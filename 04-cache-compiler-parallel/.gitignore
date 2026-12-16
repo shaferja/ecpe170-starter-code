@@ -4,3 +4,4 @@ race_reduction
 false_sharing
 assembly/
 __pycache__/
+timing/
