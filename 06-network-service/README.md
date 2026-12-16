@@ -16,7 +16,8 @@ security, or production-reliability framework.
 - `server.py`: serial or threaded localhost server with lightweight request logs.
 - `client.py`: valid and raw-request client.
 - `protocol_tests.py`: minimal protocol-conformance tests.
-- `load_test.py`: concurrent end-to-end load generator with summary/CSV output.
+- `load_test.py`: concurrent end-to-end load generator with labeled summary CSV rows
+  and optional per-request connect/reply times.
 - `debugging-receipt-template.md`: symptom-to-next-experiment investigation record.
 - `stream_demo.py`, `frame_demo.py`, `check_request.py`: short Activity 20 demos of
   one `recv()` returning several requests, newline framing, and request checks.
@@ -80,8 +81,8 @@ have no vector-compute time.
 Keep the server running and compare one versus four concurrent clients:
 
 ```bash
-python3 load_test.py --clients 1 --requests 40 --host 127.0.0.1 --port 17000
-python3 load_test.py --clients 4 --requests 40 --host 127.0.0.1 --port 17000
+python3 load_test.py --clients 1 --requests 100 --host 127.0.0.1 --port 17000
+python3 load_test.py --clients 4 --requests 100 --host 127.0.0.1 --port 17000
 ```
 
 `--requests` is the total request count, while `--clients` is the maximum number of
@@ -94,13 +95,31 @@ Start `server.py --mode threaded` and rerun the same commands to compare schedul
 policies. This starter does not implement service batching; Activity 22 asks you to
 use its request evidence to propose where a batch queue and flush policy would fit.
 
-To append a summary receipt for several runs:
+To save a summary row for each run, name the run with `--label`:
 
 ```bash
 mkdir -p results
-python3 load_test.py --clients 4 --requests 100 \
+python3 load_test.py --clients 4 --requests 100 --label serial-4 \
   --host 127.0.0.1 --port 17000 --csv results/load-summary.csv
 ```
+
+Each run adds one row to the CSV. Rerunning with the same `--label` replaces that
+row instead of adding another, so a repeated command never leaves an extra row. A
+run without a label always adds a row.
+
+To see where each request's time went, add `--requests-csv`:
+
+```bash
+python3 load_test.py --clients 8 --requests 100 --label serial-8 \
+  --host 127.0.0.1 --port 17000 --csv results/load-summary.csv \
+  --requests-csv results/requests-8-clients.csv
+head -n 6 results/requests-8-clients.csv | column -s, -t
+```
+
+That file has one row per request, slowest first, and is replaced on every run.
+`connect_ms` is the time until the connection to the server opened; `reply_ms` is the
+rest of the request (send, server work, and reading the reply), so
+`connect_ms + reply_ms = latency_ms`.
 
 Name the timed scope when using these results: the load-test latency includes client
 connect, request serialization/send, localhost TCP, server parse/validate/compute,

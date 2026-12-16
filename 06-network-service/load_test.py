@@ -5,19 +5,22 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import platform
+import socket
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from client import send_query
+from protocol import encode_message, make_query_request
 
 
 SUMMARY_FIELDS = [
     "timestamp_utc",
+    "label",
     "architecture",
     "python_version",
     "host",
@@ -33,13 +36,20 @@ SUMMARY_FIELDS = [
     "timed_scope",
 ]
 
+REQUEST_FIELDS = ["request_id", "connect_ms", "reply_ms", "latency_ms", "ok", "error"]
+
 
 @dataclass(frozen=True)
 class RequestResult:
     request_id: str
+    connect_ms: float
     latency_ms: float
     ok: bool
     error: str | None
+
+    @property
+    def reply_ms(self) -> float:
+        return self.latency_ms - self.connect_ms
 
 
 def positive_int(value: str) -> int:
@@ -67,8 +77,17 @@ def run_request(host: str, port: int, sequence: int, timeout: float) -> RequestR
     request_id = f"load-{sequence:06d}"
     query = [1.0 + (sequence % 3) * 0.05, 2.0, 3.0]
     start = time.perf_counter()
+    connected = None
     try:
-        response = send_query(host, port, query, request_id, timeout)
+        payload = encode_message(make_query_request(query, request_id))
+        with socket.create_connection((host, port), timeout=timeout) as connection:
+            connected = time.perf_counter()  # connect_ms ends here; reply_ms starts
+            connection.sendall(payload)
+            with connection.makefile("rb") as response_stream:
+                response_line = response_stream.readline()
+        if not response_line.endswith(b"\n"):
+            raise RuntimeError("server closed without a complete response line")
+        response = json.loads(response_line)
         latency_ms = (time.perf_counter() - start) * 1000.0
         expected_distance = (query[0] - 1.0) ** 2
         ok = (
@@ -79,20 +98,52 @@ def run_request(host: str, port: int, sequence: int, timeout: float) -> RequestR
             and math.isclose(float(response["distance"]), expected_distance, rel_tol=1e-12, abs_tol=1e-12)
         )
         error = None if ok else str(response.get("error", "response_mismatch"))
-        return RequestResult(request_id, latency_ms, ok, error)
     except Exception as exc:
         latency_ms = (time.perf_counter() - start) * 1000.0
-        return RequestResult(request_id, latency_ms, False, type(exc).__name__)
+        ok, error = False, type(exc).__name__
+    connect_ms = latency_ms if connected is None else (connected - start) * 1000.0
+    return RequestResult(request_id, connect_ms, latency_ms, ok, error)
 
 
-def append_summary(path: Path, summary: dict[str, object]) -> None:
+def save_summary(path: Path, summary: dict[str, str]) -> str:
+    """Add this run's row, or replace the earlier row that has the same label."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_header = not path.exists() or path.stat().st_size == 0
-    with path.open("a", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS)
-        if write_header:
-            writer.writeheader()
-        writer.writerow(summary)
+    rows: list[dict[str, str]] = []
+    if path.exists() and path.stat().st_size > 0:
+        with path.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+    action = "added"
+    for index, row in enumerate(rows):
+        if summary["label"] and row.get("label") == summary["label"]:
+            rows[index] = summary
+            action = "replaced"
+            break
+    else:
+        rows.append(summary)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=SUMMARY_FIELDS, restval="", extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    return action
+
+
+def save_requests(path: Path, results: list[RequestResult]) -> None:
+    """Write one row per request, slowest first, replacing any earlier file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(REQUEST_FIELDS)
+        for result in sorted(results, key=lambda item: item.latency_ms, reverse=True):
+            writer.writerow(
+                [
+                    result.request_id,
+                    f"{result.connect_ms:.3f}",
+                    f"{result.reply_ms:.3f}",
+                    f"{result.latency_ms:.3f}",
+                    result.ok,
+                    result.error or "",
+                ]
+            )
 
 
 def main() -> int:
@@ -102,7 +153,17 @@ def main() -> int:
     parser.add_argument("--clients", type=positive_int, default=1)
     parser.add_argument("--requests", type=positive_int, default=40, help="total requests")
     parser.add_argument("--timeout", type=float, default=5.0)
-    parser.add_argument("--csv", type=Path, help="append one aggregate run row to this CSV")
+    parser.add_argument("--csv", type=Path, help="save one summary row for this run in this CSV")
+    parser.add_argument(
+        "--label",
+        default="",
+        help="name this run; rerunning with the same label and --csv replaces that row instead of adding one",
+    )
+    parser.add_argument(
+        "--requests-csv",
+        type=Path,
+        help="write each request's connect_ms, reply_ms, and latency_ms here, slowest first (replaces the file)",
+    )
     args = parser.parse_args()
 
     started = time.perf_counter()
@@ -124,6 +185,8 @@ def main() -> int:
     throughput = len(successes) / elapsed_s if elapsed_s > 0.0 else 0.0
     timed_scope = "client connect+send, localhost service, receive+response parse; excludes server startup"
 
+    if args.label:
+        print(f"label={args.label}")
     print(f"clients={args.clients}")
     print(f"request_count={len(results)}")
     print(f"success_count={len(successes)}")
@@ -143,22 +206,26 @@ def main() -> int:
     if args.csv:
         summary = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "label": args.label,
             "architecture": platform.machine(),
             "python_version": platform.python_version(),
             "host": args.host,
-            "port": args.port,
-            "clients": args.clients,
-            "request_count": len(results),
-            "success_count": len(successes),
-            "error_count": len(errors),
+            "port": str(args.port),
+            "clients": str(args.clients),
+            "request_count": str(len(results)),
+            "success_count": str(len(successes)),
+            "error_count": str(len(errors)),
             "elapsed_s": f"{elapsed_s:.9f}",
             "p50_latency_ms": f"{p50:.9f}",
             "p95_latency_ms": f"{p95:.9f}",
             "throughput_rps": f"{throughput:.9f}",
             "timed_scope": timed_scope,
         }
-        append_summary(args.csv, summary)
-        print(f"csv={args.csv}")
+        action = save_summary(args.csv, summary)
+        print(f"csv={args.csv} ({action} row)")
+    if args.requests_csv:
+        save_requests(args.requests_csv, results)
+        print(f"requests_csv={args.requests_csv}")
     return 0 if not errors else 2
 
 
